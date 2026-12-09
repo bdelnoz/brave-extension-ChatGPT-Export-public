@@ -37,6 +37,7 @@
   let widget = null;
   let state = structuredCloneSafe(DEFAULTS);
   let runtime = { exporting: false, stop: false, status: 'Ready', logs: [], folderHandle: null, metrics: createMetrics(), clickedExpandKeys: new Set() };
+  const conversationDataCache = new Map();
   let drag = null;
   let resizeDrag = null;
   let repeatTimer = null;
@@ -686,6 +687,8 @@
       if (effectiveExportMode === 'end') messages = messages.slice(Math.max(0, messages.length - state.messages));
       runtime.metrics.messagesAfterRange = messages.length;
       if (!messages.length) throw new Error('NO_MESSAGES');
+      if (state.exportUploadedFiles) await mergeConversationApiUploadsIntoMessages(messages);
+      if (state.exportDownloadedFiles) await mergeConversationApiDownloadsIntoMessages(messages);
       const markdown = buildMarkdown(title, messages);
       runtime.metrics.markdownChars = markdown.length;
       log(indexLogLine());
@@ -1214,6 +1217,126 @@
     };
   }
 
+  const authState = { token: '', accountId: '', loadedAt: 0 };
+
+  function currentProjectId() {
+    const path = currentPath();
+    const m = path.match(/^\/g\/([^/]+)\/c\/[a-z0-9-]{10,}/i);
+    return m ? m[1] : '';
+  }
+
+  function projectIdFromPathOrUrl(value = '') {
+    try {
+      const path = value ? new URL(String(value), location.href).pathname : currentPath();
+      const m = path.match(/^\/g\/([^/]+)(?:\/|$)/i);
+      return m ? m[1] : '';
+    } catch {
+      const m = String(value || '').match(/\/g\/([^/]+)(?:\/|$)/i);
+      return m ? m[1] : '';
+    }
+  }
+
+  async function ensureAuthState() {
+    const now = Date.now();
+    if (authState.loadedAt && now - authState.loadedAt < 60000 && authState.token) return authState;
+
+    try {
+      const m = document.cookie.match(/(?:^|;\s*)_account=([^;]+)/);
+      if (m) authState.accountId = decodeURIComponent(m[1] || '').trim();
+    } catch { /* cookie access can be unavailable */ }
+
+    try {
+      const response = await fetch('/api/auth/session', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store'
+      });
+      if (response.ok) {
+        const data = await response.json().catch(() => ({}));
+        const token = String(data?.accessToken || data?.access_token || '').trim();
+        if (token) authState.token = token.replace(/^Bearer\s+/i, '').trim();
+      }
+    } catch { /* keep cookie-only auth fallback */ }
+
+    authState.loadedAt = now;
+    return authState;
+  }
+
+  async function chatGptApiHeaders(projectId = '') {
+    const auth = await ensureAuthState();
+    const headers = new Headers();
+    if (auth.token) headers.set('authorization', `Bearer ${auth.token}`);
+    if (auth.accountId) headers.set('chatgpt-account-id', auth.accountId);
+    const pid = String(projectId || currentProjectId() || '').trim();
+    if (pid) headers.set('chatgpt-project-id', pid);
+    return headers;
+  }
+
+  function isSameOriginBackendApiUrl(value) {
+    try {
+      const u = new URL(String(value || ''), location.href);
+      return u.origin === location.origin && /\/backend-api\//i.test(u.pathname);
+    } catch {
+      return false;
+    }
+  }
+
+  function bytesToUtf8(bytes, maxBytes = 524288) {
+    try {
+      const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+      return new TextDecoder('utf-8', { fatal: false }).decode(view.slice(0, maxBytes));
+    } catch {
+      return '';
+    }
+  }
+
+  function metaDownloadUrlFromBytes(bytes, contentType = '') {
+    const ct = String(contentType || '').toLowerCase();
+    const text = bytesToUtf8(bytes, 1048576).trim();
+    if (!text) return '';
+    if (!ct.includes('json') && !/^\s*[\[{]/.test(text)) return '';
+    try {
+      const data = JSON.parse(text);
+      return String(data?.download_url || data?.url || data?.downloadUrl || data?.file_url || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  async function fetchBackendApiBytes(url, projectId = '') {
+    const response = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: await chatGptApiHeaders(projectId)
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw new Error(`DOWNLOAD_BACKEND_HTTP_${response.status}${text ? `_${text.slice(0, 80).replace(/\s+/g, '_')}` : ''}`);
+    }
+
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const contentType = String(response.headers.get('content-type') || '');
+    const metaUrl = metaDownloadUrlFromBytes(bytes, contentType);
+
+    if (metaUrl) {
+      const finalResult = await fetchAttachmentBytes(metaUrl);
+      return {
+        bytes: finalResult.bytes,
+        contentType: finalResult.contentType,
+        finalUrl: finalResult.finalUrl || metaUrl,
+        size: finalResult.bytes.length
+      };
+    }
+
+    return {
+      bytes,
+      contentType,
+      finalUrl: response.url || url,
+      size: bytes.length
+    };
+  }
+
   function runtimeMessage(message) {
     return new Promise((resolve, reject) => {
       try {
@@ -1365,6 +1488,11 @@
             markdownFilename: result.filename || '',
             name: entry.name,
             url: String(entry.url || ''),
+            sandboxPath: String(entry.sandboxPath || ''),
+            fileId: String(entry.fileId || ''),
+            conversationId: String(entry.conversationId || ''),
+            projectId: String(entry.projectId || ''),
+            messageId: String(entry.messageId || ''),
             messageIndex: Number(entry.messageIndex || 0)
           });
         });
@@ -1404,7 +1532,7 @@
         try {
           setStatus(`Attachment ${i + 1}/${attachmentRefs.length}: ${attachment.name}`);
           log(`attachment fetch ${i + 1}/${attachmentRefs.length} ${attachment.name} ${attachment.url}`);
-          const downloaded = await fetchAttachmentBytes(attachment.url);
+          const downloaded = await fetchUploadedFileBytes(attachment.url, attachment);
           files.push({ name: zipPath, content: downloaded.bytes });
           runtime.metrics.projectAttachmentsDownloaded += 1;
           log(`attachment added ${zipPath} bytes=${downloaded.bytes.length}`);
@@ -1432,9 +1560,9 @@
           setStatus(`Download ${i + 1}/${downloadRefs.length}: ${entry.name}`);
           log(`project download fetch ${i + 1}/${downloadRefs.length} ${entry.name} ${entry.url}`);
           const result = validateDownloadedFilePayload(
-          entry.name,
-          await fetchDownloadFileBytes(entry.url)
-        );
+            entry.name,
+            await fetchDownloadFileBytes(entry.url, entry)
+          );
           files.push({ name: zipPath, content: result.bytes });
           runtime.metrics.projectDownloadsDownloaded += 1;
           log(`project download added ${zipPath} bytes=${result.bytes.length}`);
@@ -1498,6 +1626,8 @@
     }
     const messages = await collectConversationForExport(started, 'full');
     if (!messages.length) throw new Error('NO_MESSAGES');
+    if (state.exportUploadedFiles) await mergeConversationApiUploadsIntoMessages(messages);
+    if (state.exportDownloadedFiles) await mergeConversationApiDownloadsIntoMessages(messages);
     const stats = countExportMessages(messages);
     const markdown = buildMarkdown(identity.displayTitle, messages);
     const attachmentMap = new Map();
@@ -2035,13 +2165,16 @@
     return s;
   }
 
+  const SUPPORTED_FILE_EXTENSIONS_PATTERN = '(?:zip|pdf|md|markdown|txt|csv|json|xml|ya?ml|docx?|xlsx?|pptx?|odt|ods|odp|png|jpe?g|gif|webp|svg|bmp|tiff?|mp3|wav|flac|ogg|m4a|mp4|mov|avi|mkv|webm|tar|gz|tgz|bz2|xz|7z|rar|sql|sqlite|db|py|js|mjs|cjs|ts|tsx|jsx|css|scss|sh|bash|zsh|ps1|bat|cmd|log|kdbx|pem|crt|cer|key)';
+  const SUPPORTED_FILE_EXTENSIONS_RE = new RegExp(`\.${SUPPORTED_FILE_EXTENSIONS_PATTERN}$`, 'i');
+
   function canonicalDownloadFilename(value) {
     let s = cleanUploadedFilename(value);
     if (!s) return '';
 
-    const fileExt = '(?:zip|pdf|md|markdown|txt|csv|json|xml|ya?ml|docx?|xlsx?|pptx?|odt|ods|odp|png|jpe?g|gif|webp|svg|bmp|tiff?|mp3|wav|flac|ogg|m4a|mp4|mov|avi|mkv|webm|tar|gz|tgz|bz2|xz|7z|rar|sql|sqlite|db|py|js|mjs|cjs|ts|tsx|jsx|css|scss|sh|bash|zsh|ps1|bat|cmd|log|kdbx|pem|crt|cer|key)';
+    const fileExt = SUPPORTED_FILE_EXTENSIONS_PATTERN;
     const suffix = '(?:(?:Document|File|Artifact)?(?:Open|Download|Preview|View|Télécharger|Telecharger|Ouvrir))+';
-    const re = new RegExp(`^(.+\\.${fileExt})${suffix}$`, 'i');
+    const re = new RegExp(`^(.+\.${fileExt})${suffix}$`, 'i');
     const m = s.match(re);
     if (m) s = m[1];
 
@@ -2051,10 +2184,11 @@
   function looksLikeUploadedFilename(value) {
     const s = cleanUploadedFilename(value);
     if (!s || s.includes('\n')) return false;
-    // Require a filename extension for text-derived candidates. Explicit
-    // data-filename/download attributes are accepted separately even if an
-    // unusual filename has no extension.
-    return /(?:^|[^\s])\.[a-z0-9][a-z0-9._+-]{0,15}$/i.test(s);
+    // Do not accept CSS utility classes or decimal fragments such as "px-2.5"
+    // as filenames. Generated/downloadable artifacts must end with a known file
+    // extension, while uncommon explicit filenames are still accepted through
+    // data-filename/download attributes before canonicalization.
+    return SUPPORTED_FILE_EXTENSIONS_RE.test(s);
   }
 
   function filenameCandidatesFromText(value) {
@@ -2266,14 +2400,13 @@
   function isStrongDownloadHref(href) {
     const raw = String(href || '').trim();
     if (!raw) return false;
-    if (/^sandbox:/i.test(raw)) return true;
-    if (/\/mnt\/data\//i.test(raw)) return true;
+    if (/^sandbox:\/{0,2}mnt\/data\//i.test(raw)) return true;
+    if (/^\/mnt\/data\//i.test(raw)) return true;
 
     try {
       const u = new URL(raw, location.href);
       const host = u.hostname.toLowerCase();
-      const path = u.pathname;
-      const lowerPath = path.toLowerCase();
+      const lowerPath = u.pathname.toLowerCase();
 
       if (host.endsWith('.oaiusercontent.com')) return true;
 
@@ -2282,20 +2415,12 @@
         || host === 'chat.openai.com'
         || host.endsWith('.openai.com')
       ) {
-        if (/(?:\/backend-api\/files\/|\/backend-api\/estuary\/|\/files\/|\/file\/|\/download(?:\/|$)|\/attachment(?:s)?\/|\/mnt\/data\/)/i.test(lowerPath)) {
+        // Strong only means a real backend/file/download endpoint. A normal
+        // ChatGPT conversation route like /g/.../c/name.pdf is an HTML viewer
+        // and must not be treated as file bytes.
+        if (/(?:\/backend-api\/conversation\/[^/]+\/interpreter\/download|\/backend-api\/files\/download\/|\/backend-api\/files\/[^/]+\/download|\/backend-api\/files\/|\/backend-api\/estuary\/|\/download(?:\/|$)|\/attachment(?:s)?\/)/i.test(lowerPath)) {
           return true;
         }
-
-        for (const key of ['filename', 'file_name', 'download']) {
-          const value = decodeURIComponent(String(u.searchParams.get(key) || '').trim());
-          const canonical = canonicalDownloadFilename(value);
-          if (looksLikeUploadedFilename(canonical)) return true;
-        }
-
-        const last = decodeURIComponent((path.split('/').pop() || '').trim());
-        const canonicalLast = canonicalDownloadFilename(last);
-        if (looksLikeUploadedFilename(canonicalLast)) return true;
-
         return false;
       }
 
@@ -2305,21 +2430,36 @@
     }
   }
 
+  function isRealDownloadUrlCandidate(value) {
+    const raw = String(value || '').trim();
+    if (!raw) return false;
+    if (/^(?:javascript:|mailto:)/i.test(raw)) return false;
+    if (/^sandbox:\/{0,2}mnt\/data\//i.test(raw)) return true;
+    if (/^\/mnt\/data\//i.test(raw)) return true;
+    if (/^(?:https?:|blob:|data:)/i.test(raw)) return true;
+    if (/^\/backend-api\//i.test(raw)) return true;
+    if (/^(?:\.\/|\.\.\/)?(?:download|downloads|file|files|attachment|attachments)\//i.test(raw)) return true;
+
+    // Relative filename-only values are names, not URLs. Class attributes such
+    // as "cursor-pointer ... px-1.5" must never become fake ChatGPT URLs.
+    if (/\s/.test(raw)) return false;
+    if (/^[A-Za-z0-9_. -]+$/i.test(raw) && looksLikeUploadedFilename(raw)) return false;
+    return /[/?#]/.test(raw);
+  }
+
   function downloadUrlCandidatesFromElement(el) {
     const found = [];
     const seen = new Set();
 
     const add = (value) => {
       const raw = String(value || '').trim();
-      if (!raw) return;
+      if (!isRealDownloadUrlCandidate(raw)) return;
 
-      // Preserve raw sandbox/blob/data values as fallback diagnostics.
       let candidate = raw;
       try {
-        if (!/^(?:sandbox:|blob:|data:)/i.test(raw)) {
-          candidate = new URL(raw, location.href).href;
-        }
-      } catch { /* keep raw */ }
+        if (/^\/mnt\/data\//i.test(raw)) candidate = `sandbox:${raw}`;
+        else if (!/^(?:sandbox:|blob:|data:)/i.test(raw)) candidate = new URL(raw, location.href).href;
+      } catch { return; }
 
       if (seen.has(candidate)) return;
       seen.add(candidate);
@@ -2345,6 +2485,8 @@
       try { add(node.href); } catch { /* ignored */ }
       try { add(node.src); } catch { /* ignored */ }
 
+      // Unknown attributes are inspected only when they look like actual URLs.
+      // Plain classes/titles/aria labels must not be converted into fake paths.
       try {
         for (const attr of Array.from(node.attributes || [])) add(attr?.value);
       } catch { /* ignored */ }
@@ -2402,57 +2544,823 @@
     }
   }
 
-  function validateDownloadedFilePayload(fileName, result) {
+  function currentConversationId() {
+    return conversationIdFromPath(currentPath()) || currentConversationIdFromActiveLinks();
+  }
+
+  function normalizeSandboxPath(value, fallbackName = '') {
+    const rawInput = String(value || '').trim();
+    const fallback = cleanUploadedFilename(fallbackName || '');
+    let raw = rawInput;
+
+    if (/^sandbox:\/\//i.test(raw)) raw = raw.replace(/^sandbox:\/\//i, '/');
+    else if (/^sandbox:\//i.test(raw)) raw = raw.replace(/^sandbox:\//i, '/');
+    else if (/^sandbox:/i.test(raw)) raw = raw.replace(/^sandbox:/i, '');
+
+    try { raw = decodeURIComponent(raw); } catch { /* keep raw */ }
+
+    const marker = raw.match(/\/mnt\/data\/[^\n\r"'<>`\]]+/i);
+    if (marker) raw = marker[0];
+    else if (!raw && fallback) raw = `/mnt/data/${fallback}`;
+    else if (fallback && looksLikeUploadedFilename(raw)) raw = `/mnt/data/${raw}`;
+
+    raw = raw.replace(/\\+/g, '/').replace(/[?#].*$/g, '').trim();
+    raw = raw.replace(/[),.;:]+$/g, '');
+    if (!raw.startsWith('/mnt/data/')) return '';
+    if (raw.includes('\0') || raw.includes('..')) return '';
+    return raw;
+  }
+
+  function sandboxPathsFromText(value, fallbackName = '') {
+    const raw = String(value || '');
+    const out = [];
+    const seen = new Set();
+    const add = (candidate) => {
+      const path = normalizeSandboxPath(candidate, fallbackName);
+      if (!path || seen.has(path)) return;
+      seen.add(path);
+      out.push(path);
+    };
+
+    (raw.match(/sandbox:\/{0,2}mnt\/data\/[^\n\r"'<>`\]]+/ig) || []).forEach(add);
+    (raw.match(/\/mnt\/data\/[^\n\r"'<>`\]]+/ig) || []).forEach(add);
+    if (!out.length && fallbackName) add(`/mnt/data/${fallbackName}`);
+    return out;
+  }
+
+  function messageIdFromElement(el) {
+    if (!el) return '';
+    const attrs = [
+      'data-message-id',
+      'data-messageid',
+      'data-testid',
+      'id',
+      'aria-describedby'
+    ];
+
+    let node = el;
+    for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+      for (const attrName of attrs) {
+        const value = String(node.getAttribute?.(attrName) || '');
+        const explicit = value.match(/(?:msg|message)[-_]([a-z0-9-]{10,})/i);
+        if (explicit) return explicit[1];
+        const uuid = value.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+        if (uuid) return uuid[0];
+      }
+    }
+
+    try {
+      const child = el.querySelector?.('[data-message-id], [data-messageid], [id*="message" i], [data-testid*="message" i]');
+      if (child) return messageIdFromElement(child);
+    } catch { /* ignored */ }
+
+    return '';
+  }
+
+  function fileIdsFromText(value) {
+    const raw = String(value || '');
+    const ids = raw.match(/file-[A-Za-z0-9_-]{10,}/g) || [];
+    return Array.from(new Set(ids));
+  }
+
+  function downloadUrlsFromText(value) {
+    const raw = String(value || '');
+    const urls = raw.match(/https:\/\/[^\s"'<>`\\]+/g) || [];
+    return Array.from(new Set(urls)).filter(isStrongDownloadHref);
+  }
+
+  function collectStringsDeep(value, maxDepth = 6, out = []) {
+    if (out.length > 4000 || maxDepth < 0 || value == null) return out;
+    if (typeof value === 'string') {
+      if (value) out.push(value);
+      return out;
+    }
+    if (typeof value !== 'object') return out;
+    if (Array.isArray(value)) {
+      value.forEach((item) => collectStringsDeep(item, maxDepth - 1, out));
+      return out;
+    }
+    Object.keys(value).forEach((key) => {
+      if (typeof key === 'string') out.push(key);
+      collectStringsDeep(value[key], maxDepth - 1, out);
+    });
+    return out;
+  }
+
+  function localMessageIdFromObject(obj, current = '') {
+    if (!obj || typeof obj !== 'object') return current;
+    const role = String(obj?.author?.role || obj?.message?.author?.role || obj?.role || '').toLowerCase();
+    const id = String(obj?.message?.id || obj?.id || obj?.message_id || obj?.messageId || '').trim();
+    if (id && (role === 'assistant' || /^msg[_-]/i.test(id) || /[0-9a-f-]{20,}/i.test(id))) return id;
+    return current;
+  }
+
+  async function fetchConversationJson(conversationId, projectId = '') {
+    const cid = String(conversationId || '').trim();
+    const pid = String(projectId || currentProjectId() || '').trim();
+    if (!cid) throw new Error('DOWNLOAD_CONVERSATION_ID_MISSING');
+    const cacheKey = `${cid}|${pid}`;
+    if (conversationDataCache.has(cacheKey)) return conversationDataCache.get(cacheKey);
+
+    const url = `${location.origin}/backend-api/conversation/${encodeURIComponent(cid)}`;
+    const response = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: await chatGptApiHeaders(pid)
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw new Error(`CONVERSATION_HTTP_${response.status}${text ? `_${text.slice(0, 80).replace(/\s+/g, '_')}` : ''}`);
+    }
+    const data = await response.json();
+    conversationDataCache.set(cacheKey, data);
+    return data;
+  }
+
+  function conversationDownloadEndpointCandidates(conversationId, messageId, sandboxPath) {
+    const cid = String(conversationId || '').trim();
+    const mid = String(messageId || '').trim();
+    const path = normalizeSandboxPath(sandboxPath || '');
+    if (!cid || !path) return [];
+
+    const base = `${location.origin}/backend-api/conversation/${encodeURIComponent(cid)}/interpreter/download`;
+    const out = [];
+    if (mid) {
+      const withMessage = new URLSearchParams();
+      withMessage.set('message_id', mid);
+      withMessage.set('sandbox_path', path);
+      out.push(`${base}?${withMessage.toString()}`);
+    }
+
+    const noMessage = new URLSearchParams();
+    noMessage.set('sandbox_path', path);
+    out.push(`${base}?${noMessage.toString()}`);
+    return out;
+  }
+
+  function fileDownloadEndpointCandidates(fileId) {
+    const fid = String(fileId || '').trim();
+    if (!/^file-[A-Za-z0-9_-]{10,}$/.test(fid)) return [];
+    return [
+      `${location.origin}/backend-api/files/download/${encodeURIComponent(fid)}?inline=false`,
+      `${location.origin}/backend-api/files/download/${encodeURIComponent(fid)}`,
+      `${location.origin}/backend-api/files/${encodeURIComponent(fid)}/download`
+    ];
+  }
+
+  function findConversationDownloadCandidates(data, fileName, conversationId) {
+    const target = canonicalDownloadFilename(fileName || '');
+    const targetLow = target.toLowerCase();
+    if (!targetLow) return [];
+
+    const out = [];
+    const seen = new Set();
+    const add = (candidate) => {
+      const item = Object.assign({ conversationId }, candidate || {});
+      const key = [item.url || '', item.sandboxPath || '', item.fileId || '', item.messageId || ''].join('|');
+      if (!key.replace(/\|/g, '') || seen.has(key)) return;
+      seen.add(key);
+      out.push(item);
+    };
+
+    const walk = (node, ctx = {}, depth = 0) => {
+      if (!node || depth > 32) return;
+      if (typeof node === 'string') {
+        if (!node.toLowerCase().includes(targetLow)) return;
+        downloadUrlsFromText(node).forEach((url) => add({ url, messageId: ctx.messageId || '' }));
+        sandboxPathsFromText(node, target).forEach((sandboxPath) => add({ sandboxPath, messageId: ctx.messageId || '' }));
+        fileIdsFromText(node).forEach((fileId) => add({ fileId, messageId: ctx.messageId || '' }));
+        return;
+      }
+      if (typeof node !== 'object') return;
+
+      const nextCtx = Object.assign({}, ctx, { messageId: localMessageIdFromObject(node, ctx.messageId || '') });
+
+      if (!Array.isArray(node)) {
+        const strings = collectStringsDeep(node, 4, []);
+        if (strings.some((s) => String(s).toLowerCase().includes(targetLow))) {
+          strings.forEach((s) => {
+            downloadUrlsFromText(s).forEach((url) => add({ url, messageId: nextCtx.messageId || '' }));
+            sandboxPathsFromText(s, target).forEach((sandboxPath) => add({ sandboxPath, messageId: nextCtx.messageId || '' }));
+            fileIdsFromText(s).forEach((fileId) => add({ fileId, messageId: nextCtx.messageId || '' }));
+          });
+        }
+      }
+
+      if (Array.isArray(node)) {
+        node.forEach((item) => walk(item, nextCtx, depth + 1));
+      } else {
+        Object.keys(node).forEach((key) => walk(node[key], nextCtx, depth + 1));
+      }
+    };
+
+    walk(data, {}, 0);
+    return out;
+  }
+
+  function pointerToFileId(value) {
+    const raw = String(value || '').trim();
+    const m = raw.match(/file[-_][A-Za-z0-9_-]{8,}/i);
+    return m ? m[0] : '';
+  }
+
+  function filenameFromMetaObject(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    const values = [
+      obj.name,
+      obj.file_name,
+      obj.filename,
+      obj.title,
+      obj.display_name,
+      obj?.metadata?.name,
+      obj?.metadata?.file_name,
+      obj?.metadata?.filename
+    ];
+    for (const value of values) {
+      const cleaned = canonicalDownloadFilename(value || '');
+      if (cleaned && looksLikeUploadedFilename(cleaned)) return cleaned;
+    }
+    return '';
+  }
+
+  function addApiDownloadCandidate(out, seen, candidate) {
+    const name = canonicalDownloadFilename(candidate?.name || downloadFilenameFromHref(candidate?.pointer || candidate?.url || candidate?.sandboxPath || ''));
+    const sandboxPath = normalizeSandboxPath(candidate?.sandboxPath || candidate?.pointer || '', name);
+    const fileId = pointerToFileId(candidate?.fileId || candidate?.file_id || candidate?.pointer || candidate?.url || '');
+    const url = String(candidate?.url || (sandboxPath ? `sandbox:${sandboxPath}` : '') || '').trim();
+    if (!name || !looksLikeUploadedFilename(name)) return;
+    const key = [name.toLowerCase(), sandboxPath, fileId, candidate?.messageId || '', candidate?.conversationId || ''].join('|');
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      name,
+      url: url || (fileId ? `${location.origin}/backend-api/files/download/${encodeURIComponent(fileId)}?inline=false` : ''),
+      sandboxPath,
+      fileId,
+      conversationId: String(candidate?.conversationId || ''),
+      projectId: String(candidate?.projectId || ''),
+      messageId: String(candidate?.messageId || '')
+    });
+  }
+
+  function filenameFromUploadMetaObject(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    const values = [
+      obj.name,
+      obj.file_name,
+      obj.filename,
+      obj.title,
+      obj.display_name,
+      obj?.metadata?.name,
+      obj?.metadata?.file_name,
+      obj?.metadata?.filename,
+      obj?.metadata?.title
+    ];
+    for (const value of values) {
+      const cleaned = cleanUploadedFilename(value || '');
+      if (cleaned && looksLikeUploadedFilename(cleaned)) return cleaned;
+    }
+    return '';
+  }
+
+  function addApiUploadCandidate(out, seen, candidate) {
+    const name = cleanUploadedFilename(
+      candidate?.name
+      || filenameFromUploadMetaObject(candidate?.raw)
+      || uploadedFilenameFromHref(candidate?.url || candidate?.pointer || '')
+      || downloadFilenameFromHref(candidate?.url || candidate?.pointer || '')
+      || ''
+    );
+    const fileId = pointerToFileId(candidate?.fileId || candidate?.file_id || candidate?.pointer || candidate?.url || '');
+    let url = String(candidate?.url || '').trim();
+
+    if (!url && fileId) {
+      url = `${location.origin}/backend-api/files/download/${encodeURIComponent(fileId)}?inline=false`;
+    }
+
+    if (!name || !looksLikeUploadedFilename(name)) return;
+    if (!url || !/^https:/i.test(url)) return;
+
+    const key = [name.toLowerCase(), url, fileId, candidate?.messageId || '', candidate?.conversationId || ''].join('|');
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      name,
+      url,
+      fileId,
+      conversationId: String(candidate?.conversationId || ''),
+      projectId: String(candidate?.projectId || ''),
+      messageId: String(candidate?.messageId || '')
+    });
+  }
+
+  function collectConversationApiUploadEntries(data, conversationId = '', projectId = '') {
+    const mapping = data?.mapping || {};
+    const out = [];
+    const seen = new Set();
+    const cid = String(conversationId || data?.conversation_id || '').trim();
+    const pid = String(projectId || data?.gizmo_id || data?.conversation_template_id || '').trim();
+
+    const inspectUploadRef = (ref, ctx = {}) => {
+      if (!ref || typeof ref !== 'object') return;
+      const refName = filenameFromUploadMetaObject(ref);
+      const refFileId = String(
+        ref.file_id
+        || ref.fileId
+        || ref.id
+        || pointerToFileId(ref.asset_pointer || ref.pointer || ref.url || ref.download_url || '')
+        || ''
+      ).trim();
+      const refUrl = String(ref.url || ref.download_url || ref.downloadUrl || ref.file_url || ref.fileUrl || '').trim();
+      const refPointer = String(ref.asset_pointer || ref.pointer || '').trim();
+
+      addApiUploadCandidate(out, seen, {
+        name: refName,
+        url: isRealDownloadUrlCandidate(refUrl) && /^https:/i.test(refUrl) ? refUrl : '',
+        pointer: refPointer,
+        fileId: refFileId,
+        raw: ref,
+        conversationId: cid,
+        projectId: String(ctx.projectId || pid || ''),
+        messageId: String(ctx.messageId || '')
+      });
+
+      // Some upload references are nested one level below the visible metadata.
+      for (const key of [
+        'file',
+        'attachment',
+        'asset',
+        'metadata',
+        'uploaded_file',
+        'uploadedFile',
+        'source',
+        'source_file',
+        'sourceFile'
+      ]) {
+        const child = ref[key];
+        if (child && typeof child === 'object' && child !== ref) inspectUploadRef(child, ctx);
+      }
+    };
+
+    Object.keys(mapping).forEach((key) => {
+      const node = mapping[key];
+      const msg = node?.message || node;
+      if (!msg || typeof msg !== 'object') return;
+
+      const role = String(msg?.author?.role || msg?.role || '').toLowerCase();
+      if (role !== 'user') return;
+
+      const messageId = String(msg?.id || key || '').trim();
+      const msgProjectId = String(pid || msg?.metadata?.gizmo_id || msg?.metadata?.conversation_template_id || '').trim();
+      const ctx = { messageId, projectId: msgProjectId };
+      const meta = msg.metadata || {};
+
+      (Array.isArray(meta.attachments) ? meta.attachments : []).forEach((ref) => inspectUploadRef(ref, ctx));
+      (Array.isArray(meta.files) ? meta.files : []).forEach((ref) => inspectUploadRef(ref, ctx));
+      (Array.isArray(meta.uploaded_files) ? meta.uploaded_files : []).forEach((ref) => inspectUploadRef(ref, ctx));
+      (Array.isArray(meta.uploadedFiles) ? meta.uploadedFiles : []).forEach((ref) => inspectUploadRef(ref, ctx));
+
+      const refsByFile = meta.content_references_by_file || meta.content_references || {};
+      if (Array.isArray(refsByFile)) refsByFile.forEach((ref) => inspectUploadRef(ref, ctx));
+      else Object.values(refsByFile).flat().forEach((ref) => inspectUploadRef(ref, ctx));
+
+      const parts = Array.isArray(msg?.content?.parts) ? msg.content.parts : [];
+      parts.forEach((part) => {
+        if (part && typeof part === 'object') inspectUploadRef(part, ctx);
+      });
+    });
+
+    return out;
+  }
+
+  async function mergeConversationApiUploadsIntoMessages(messages) {
+    const cid = currentConversationId();
+    if (!cid || !Array.isArray(messages) || !messages.length) return messages;
+    const pid = currentProjectId();
+
+    try {
+      const data = await fetchConversationJson(cid, pid);
+      const apiEntries = collectConversationApiUploadEntries(data, cid, pid);
+      if (!apiEntries.length) {
+        log(`upload api entries conversation=${cid} count=0`);
+        return messages;
+      }
+
+      const target = [...messages].reverse().find((m) => String(m?.role || '').toLowerCase() === 'user') || messages[0];
+      const merged = new Map();
+      (Array.isArray(target.uploads) ? target.uploads : []).forEach((entry) => {
+        const key = `${String(entry?.name || '').toLowerCase()}|${String(entry?.url || '')}|${String(entry?.fileId || '')}`;
+        if (entry?.name && !merged.has(key)) merged.set(key, entry);
+      });
+      apiEntries.forEach((entry) => {
+        const key = `${String(entry?.name || '').toLowerCase()}|${String(entry?.url || '')}|${String(entry?.fileId || '')}`;
+        if (entry?.name && !merged.has(key)) merged.set(key, entry);
+      });
+      target.uploads = Array.from(merged.values());
+      log(`upload api entries conversation=${cid} count=${apiEntries.length} ${apiEntries.map((entry) => entry.name).join(' | ')}`);
+    } catch (error) {
+      log(`upload api entries failed conversation=${cid} ${error?.message || error}`);
+    }
+
+    return messages;
+  }
+
+  function collectConversationApiDownloadEntries(data, conversationId = '', projectId = '') {
+    const mapping = data?.mapping || {};
+    const out = [];
+    const seen = new Set();
+    const cid = String(conversationId || data?.conversation_id || '').trim();
+    const pid = String(projectId || data?.gizmo_id || data?.conversation_template_id || '').trim();
+
+    Object.keys(mapping).forEach((key) => {
+      const node = mapping[key];
+      const msg = node?.message || node;
+      if (!msg || typeof msg !== 'object') return;
+
+      const role = String(msg?.author?.role || msg?.role || '').toLowerCase();
+      if (role === 'user') return;
+
+      const messageId = String(msg?.id || key || '').trim();
+      const msgProjectId = String(pid || msg?.metadata?.gizmo_id || msg?.metadata?.conversation_template_id || '').trim();
+      // Do not scan the full assistant message text here. Code blocks and
+      // terminal commands often contain /mnt/data paths that are not offered
+      // downloads. Only structured API references are accepted below.
+
+      const inspectRef = (ref) => {
+        if (!ref || typeof ref !== 'object') return;
+        const refName = filenameFromMetaObject(ref);
+        const refFileId = String(ref.file_id || ref.fileId || pointerToFileId(ref.id || ref.asset_pointer || ref.pointer || '') || '').trim();
+        const refPointer = String(ref.asset_pointer || ref.pointer || ref.url || ref.download_url || ref.downloadUrl || ref.file_url || '').trim();
+        const refSandbox = normalizeSandboxPath(ref.sandbox_path || ref.sandboxPath || refPointer, refName);
+        const fileSignal = Boolean(
+          refName
+          || refFileId
+          || refPointer
+          || refSandbox
+          || ref.file_id
+          || ref.fileId
+          || ref.sandbox_path
+          || ref.sandboxPath
+          || ref.asset_pointer
+          || ref.pointer
+          || ref.download_url
+          || ref.downloadUrl
+          || ref.file_url
+          || ref.fileUrl
+          || ref.audio_asset_pointer
+          || ref.image_asset_pointer
+        );
+
+        if (!fileSignal) return;
+
+        if (refSandbox || refFileId || refPointer) {
+          addApiDownloadCandidate(out, seen, {
+            name: refName || downloadFilenameFromHref(refPointer || refSandbox || refFileId),
+            url: isRealDownloadUrlCandidate(refPointer) ? refPointer : '',
+            sandboxPath: refSandbox,
+            fileId: refFileId,
+            conversationId: cid,
+            projectId: msgProjectId,
+            messageId
+          });
+        }
+
+        const refStrings = collectStringsDeep(ref, 5, []);
+        refStrings.forEach((value) => {
+          sandboxPathsFromText(value, refName).forEach((sandboxPath) => {
+            addApiDownloadCandidate(out, seen, {
+              name: refName || downloadFilenameFromHref(`sandbox:${sandboxPath}`),
+              sandboxPath,
+              conversationId: cid,
+              projectId: msgProjectId,
+              messageId
+            });
+          });
+          fileIdsFromText(value).forEach((fileId) => {
+            addApiDownloadCandidate(out, seen, {
+              name: refName || fileId,
+              fileId,
+              conversationId: cid,
+              projectId: msgProjectId,
+              messageId
+            });
+          });
+        });
+      };
+
+      const meta = msg.metadata || {};
+      (Array.isArray(meta.attachments) ? meta.attachments : []).forEach(inspectRef);
+
+      const refsByFile = meta.content_references_by_file || meta.content_references || {};
+      if (Array.isArray(refsByFile)) refsByFile.forEach(inspectRef);
+      else Object.values(refsByFile).flat().forEach(inspectRef);
+
+      const n7 = meta.n7jupd_crefs_by_file || meta.n7jupd_crefs || {};
+      if (Array.isArray(n7)) n7.forEach(inspectRef);
+      else Object.values(n7).flat().forEach(inspectRef);
+
+      const parts = Array.isArray(msg?.content?.parts) ? msg.content.parts : [];
+      parts.forEach((part) => {
+        if (!part || typeof part !== 'object') return;
+        inspectRef(part);
+        inspectRef(part.audio_asset_pointer);
+        inspectRef(part.image_asset_pointer);
+      });
+    });
+
+    return out;
+  }
+
+  async function mergeConversationApiDownloadsIntoMessages(messages) {
+    const cid = currentConversationId();
+    if (!cid || !Array.isArray(messages) || !messages.length) return messages;
+    const pid = currentProjectId();
+
+    try {
+      const data = await fetchConversationJson(cid, pid);
+      const apiEntries = collectConversationApiDownloadEntries(data, cid, pid);
+      if (!apiEntries.length) {
+        log(`download api entries conversation=${cid} count=0`);
+        return messages;
+      }
+
+      const target = [...messages].reverse().find((m) => String(m?.role || '').toLowerCase() === 'assistant') || messages[messages.length - 1];
+      const merged = new Map();
+      (Array.isArray(target.downloads) ? target.downloads : []).forEach((entry) => {
+        const key = `${String(entry?.name || '').toLowerCase()}|${String(entry?.url || '')}|${String(entry?.sandboxPath || '')}|${String(entry?.fileId || '')}`;
+        if (entry?.name && !merged.has(key)) merged.set(key, entry);
+      });
+      apiEntries.forEach((entry) => {
+        const key = `${String(entry?.name || '').toLowerCase()}|${String(entry?.url || '')}|${String(entry?.sandboxPath || '')}|${String(entry?.fileId || '')}`;
+        if (entry?.name && !merged.has(key)) merged.set(key, entry);
+      });
+      target.downloads = Array.from(merged.values());
+      log(`download api entries conversation=${cid} count=${apiEntries.length} ${apiEntries.map((entry) => entry.name).join(' | ')}`);
+    } catch (error) {
+      log(`download api entries failed conversation=${cid} ${error?.message || error}`);
+    }
+
+    return messages;
+  }
+
+  function bytesStartWith(bytes, signature) {
+    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    if (!view.length || view.length < signature.length) return false;
+    return signature.every((value, index) => view[index] === value);
+  }
+
+  function bytesLookLikeJsonError(bytes, contentType = '') {
+    const ct = String(contentType || '').toLowerCase();
+    const text = bytesToUtf8(bytes, 4096).trim();
+    if (!text) return false;
+    if (!ct.includes('json') && !/^[{[]/.test(text)) return false;
+    try {
+      const data = JSON.parse(text);
+      const lower = text.toLowerCase();
+      return Boolean(
+        data?.error
+        || data?.detail
+        || data?.message
+        || data?.code
+        || lower.includes('not found')
+        || lower.includes('expired')
+        || lower.includes('missing')
+        || lower.includes('unauthorized')
+        || lower.includes('forbidden')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function expectedBinarySignatureOk(fileName, result) {
+    const name = String(fileName || '').toLowerCase();
+    const bytes = result?.bytes instanceof Uint8Array ? result.bytes : new Uint8Array(result?.bytes || []);
+    if (!bytes.length) return false;
+
+    if (/\.pdf$/i.test(name)) return bytesStartWith(bytes, [0x25, 0x50, 0x44, 0x46]);
+    if (/\.png$/i.test(name)) return bytesStartWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    if (/\.jpe?g$/i.test(name)) return bytesStartWith(bytes, [0xff, 0xd8, 0xff]);
+    if (/\.gif$/i.test(name)) return bytesStartWith(bytes, [0x47, 0x49, 0x46, 0x38]);
+    if (/\.(?:zip|docx|xlsx|pptx|odt|ods|odp|jar)$/i.test(name)) return bytesStartWith(bytes, [0x50, 0x4b]);
+    if (/\.webp$/i.test(name)) return bytesStartWith(bytes, [0x52, 0x49, 0x46, 0x46]) && bytesToUtf8(bytes.slice(8, 12), 4) === 'WEBP';
+    return true;
+  }
+
+  function validateFilePayload(fileName, result, label = 'DOWNLOAD') {
     const name = canonicalDownloadFilename(fileName);
     const contentType = String(result?.contentType || '').toLowerCase();
     const expectsHtml = /\.(?:html?|xhtml)$/i.test(name);
+    const expectsJson = /\.(?:json|geojson|ipynb)$/i.test(name);
     const isHtml = contentType.includes('text/html') || bytesLookLikeHtml(result?.bytes);
 
     if (isHtml && !expectsHtml) {
-      throw new Error('DOWNLOAD_REJECTED_HTML_VIEWER');
+      throw new Error(`${label}_REJECTED_HTML_VIEWER`);
+    }
+
+    if (!expectsJson && bytesLookLikeJsonError(result?.bytes, contentType)) {
+      throw new Error(`${label}_REJECTED_JSON_ERROR`);
+    }
+
+    if (!expectedBinarySignatureOk(name, result)) {
+      throw new Error(`${label}_REJECTED_BAD_SIGNATURE`);
     }
 
     return result;
   }
 
-  async function fetchDownloadFileBytes(url) {
+  function validateDownloadedFilePayload(fileName, result) {
+    return validateFilePayload(fileName, result, 'DOWNLOAD');
+  }
+
+  function validateUploadedFilePayload(fileName, result) {
+    return validateFilePayload(fileName, result, 'UPLOAD');
+  }
+
+  async function fetchUploadedFileBytes(url, entry = {}) {
     const raw = String(url || '').trim();
-    if (!raw) throw new Error('DOWNLOAD_URL_MISSING');
+    const fileName = canonicalDownloadFilename(entry?.name || '') || cleanUploadedFilename(entry?.name || '');
+    const projectId = String(entry?.projectId || currentProjectId() || '').trim();
+    const fileId = String(entry?.fileId || pointerToFileId(raw) || '').trim();
+    const errors = [];
+    const tried = new Set();
 
-    // HTTPS uses the existing authenticated background fetch bridge.
-    if (/^https:/i.test(raw)) return fetchAttachmentBytes(raw);
+    const attempt = async (candidate, label = 'upload') => {
+      const href = String(candidate || '').trim();
+      if (!href || tried.has(href)) return null;
+      tried.add(href);
+      try {
+        let result;
+        if (/^https:/i.test(href)) {
+          result = isSameOriginBackendApiUrl(href)
+            ? await fetchBackendApiBytes(href, projectId)
+            : await fetchAttachmentBytes(href);
+        } else {
+          throw new Error('UPLOAD_URL_NOT_FETCHABLE');
+        }
 
-    // data: and blob: can sometimes be read directly from the content-script
-    // context. This is safe fallback behavior and avoids unnecessary rejection.
-    if (/^(?:data:|blob:)/i.test(raw)) {
-      const response = await fetch(raw);
-      if (!response.ok) throw new Error(`DOWNLOAD_HTTP_${response.status}`);
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      return {
-        bytes,
-        contentType: String(response.headers.get('content-type') || ''),
-        finalUrl: raw,
-        size: bytes.length
-      };
+        validateUploadedFilePayload(fileName || href, result);
+        log(`upload candidate ok ${label} ${href} bytes=${result.bytes.length}`);
+        return result;
+      } catch (error) {
+        errors.push(`${label}:${error?.message || error}`);
+        log(`upload candidate failed ${label} ${href} ${error?.message || error}`);
+        return null;
+      }
+    };
+
+    if (/^https:/i.test(raw)) {
+      const direct = await attempt(raw, 'direct');
+      if (direct) return direct;
     }
 
-    throw new Error(/^sandbox:/i.test(raw) ? 'DOWNLOAD_SANDBOX_URL_NOT_FETCHABLE' : 'DOWNLOAD_URL_NOT_FETCHABLE');
+    for (const endpoint of fileDownloadEndpointCandidates(fileId)) {
+      const byFileId = await attempt(endpoint, 'file-id');
+      if (byFileId) return byFileId;
+    }
+
+    throw new Error(errors.length ? errors.join(' | ') : 'UPLOAD_FETCH_FAILED');
+  }
+
+  async function fetchDownloadFileBytes(url, entry = {}) {
+    const raw = String(url || '').trim();
+    const fileName = canonicalDownloadFilename(entry?.name || '');
+    const conversationId = String(entry?.conversationId || currentConversationId() || '').trim();
+    const messageId = String(entry?.messageId || '').trim();
+    const projectId = String(entry?.projectId || currentProjectId() || '').trim();
+    const fileId = String(entry?.fileId || '').trim();
+    const sandboxPath = normalizeSandboxPath(entry?.sandboxPath || raw, fileName)
+      || (fileName ? `/mnt/data/${fileName}` : '');
+    const errors = [];
+    const tried = new Set();
+
+    const attempt = async (candidate, label = 'download') => {
+      const href = String(candidate || '').trim();
+      if (!href || tried.has(href)) return null;
+      tried.add(href);
+      try {
+        let result;
+        if (/^https:/i.test(href)) {
+          result = isSameOriginBackendApiUrl(href)
+            ? await fetchBackendApiBytes(href, projectId)
+            : await fetchAttachmentBytes(href);
+        } else if (/^(?:data:|blob:)/i.test(href)) {
+          const response = await fetch(href);
+          if (!response.ok) throw new Error(`DOWNLOAD_HTTP_${response.status}`);
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          result = {
+            bytes,
+            contentType: String(response.headers.get('content-type') || ''),
+            finalUrl: href,
+            size: bytes.length
+          };
+        } else {
+          throw new Error(/^sandbox:/i.test(href) ? 'DOWNLOAD_SANDBOX_NEEDS_RESOLVE' : 'DOWNLOAD_URL_NOT_FETCHABLE');
+        }
+
+        const metaUrl = metaDownloadUrlFromBytes(result.bytes, result.contentType);
+        if (metaUrl) {
+          const finalResult = await fetchAttachmentBytes(metaUrl);
+          validateDownloadedFilePayload(fileName || href, finalResult);
+          log(`download candidate ok ${label}-meta ${href} -> ${metaUrl} bytes=${finalResult.bytes.length}`);
+          return finalResult;
+        }
+
+        validateDownloadedFilePayload(fileName || href, result);
+        log(`download candidate ok ${label} ${href} bytes=${result.bytes.length}`);
+        return result;
+      } catch (error) {
+        errors.push(`${label}:${error?.message || error}`);
+        log(`download candidate failed ${label} ${href} ${error?.message || error}`);
+        return null;
+      }
+    };
+
+    if (/^(?:https:|blob:|data:)/i.test(raw)) {
+      const direct = await attempt(raw, 'direct');
+      if (direct) return direct;
+    }
+
+    for (const endpoint of fileDownloadEndpointCandidates(fileId)) {
+      const byFileId = await attempt(endpoint, 'entry-file-id');
+      if (byFileId) return byFileId;
+    }
+
+    for (const candidate of conversationDownloadEndpointCandidates(conversationId, messageId, sandboxPath)) {
+      const resolved = await attempt(candidate, 'sandbox');
+      if (resolved) return resolved;
+    }
+
+    if (conversationId && fileName) {
+      try {
+        const conversationData = await fetchConversationJson(conversationId, projectId);
+        const apiCandidates = findConversationDownloadCandidates(conversationData, fileName, conversationId);
+        const fullApiCandidates = collectConversationApiDownloadEntries(conversationData, conversationId, projectId)
+          .filter((candidate) => String(candidate?.name || '').toLowerCase() === fileName.toLowerCase());
+        log(`download api candidates ${fileName} count=${apiCandidates.length + fullApiCandidates.length}`);
+
+        for (const candidate of [...fullApiCandidates, ...apiCandidates]) {
+          if (candidate.url && !/^sandbox:/i.test(candidate.url)) {
+            const byUrl = await attempt(candidate.url, 'api-url');
+            if (byUrl) return byUrl;
+          }
+          for (const endpoint of fileDownloadEndpointCandidates(candidate.fileId)) {
+            const byFileId = await attempt(endpoint, 'file-id');
+            if (byFileId) return byFileId;
+          }
+          const candidateSandbox = normalizeSandboxPath(candidate.sandboxPath || candidate.url, fileName) || sandboxPath;
+          for (const endpoint of conversationDownloadEndpointCandidates(conversationId, candidate.messageId || messageId, candidateSandbox)) {
+            const bySandbox = await attempt(endpoint, 'api-sandbox');
+            if (bySandbox) return bySandbox;
+          }
+        }
+      } catch (error) {
+        errors.push(`conversation-api:${error?.message || error}`);
+        log(`download conversation api failed ${fileName} ${error?.message || error}`);
+      }
+    }
+
+    if (!raw && !sandboxPath && !fileId) throw new Error('DOWNLOAD_URL_MISSING');
+    throw new Error(errors.length ? errors.join(' | ') : 'DOWNLOAD_FETCH_FAILED');
   }
 
   function extractDownloadFileEntries(container, role) {
     if (!container || String(role || '').toLowerCase() !== 'assistant') return [];
 
     const found = new Map();
+    const conversationId = currentConversationId();
+    const projectId = currentProjectId();
+    const containerMessageId = messageIdFromElement(container);
 
-    const add = (name, href = '') => {
+    const add = (name, href = '', extra = {}) => {
       const cleaned = canonicalDownloadFilename(name);
       if (!cleaned || !looksLikeUploadedFilename(cleaned)) return;
-      const key = cleaned.toLowerCase();
-      const existing = found.get(key);
-      if (!existing) {
-        found.set(key, { name: cleaned, url: String(href || '') });
-      } else if (!existing.url && href) {
-        existing.url = String(href);
+
+      const realHref = isRealDownloadUrlCandidate(href) ? String(href || '') : '';
+      const sandboxPath = normalizeSandboxPath(extra.sandboxPath || realHref, cleaned);
+      const fileId = String(extra.fileId || pointerToFileId(realHref) || '').trim();
+
+      // Never invent sandbox:/mnt/data/<filename> from a label only.
+      // The conversation API merge supplies real sandbox paths/file IDs for
+      // generated assistant files. DOM labels alone caused 106-byte JSON/error
+      // payloads and fake entries in Download/.
+      if (!realHref && !sandboxPath && !fileId) return;
+
+      const url = realHref || (sandboxPath ? `sandbox:${sandboxPath}` : '');
+      const messageId = String(extra.messageId || containerMessageId || '').trim();
+      const key = `${cleaned.toLowerCase()}|${url}|${messageId}|${conversationId}|${fileId}`;
+
+      if (!found.has(key)) {
+        found.set(key, {
+          name: cleaned,
+          url,
+          sandboxPath,
+          fileId,
+          conversationId,
+          projectId,
+          messageId
+        });
       }
     };
 
@@ -2500,6 +3408,7 @@
       if (!el || el.closest?.(`#${WIDGET_ID}`)) return;
 
       const href = bestDownloadUrlFromElement(el);
+      const messageId = messageIdFromElement(el) || containerMessageId;
 
       const explicitDownload = el.hasAttribute?.('download')
         || Boolean(el.getAttribute?.('data-filename'))
@@ -2527,23 +3436,23 @@
         || elementLooksLikeAttachmentCard(el);
 
       const strongHref = isStrongDownloadHref(href);
-
-      // Critical v5.0.17 rule:
-      // A clickable Assistant element that visibly carries a filename is a
-      // download offer even when ChatGPT hides the real file URL behind UI code.
       const clickableFilename = visibleNames.length > 0 || labelNames.length > 0;
 
+      // Ignore generic ChatGPT buttons unless they carry a real filename/download
+      // signal. This removes CSS-class false positives from the project index.
       if (!explicitDownload && !structural && !strongHref && !downloadVerb && !clickableFilename) return;
+      if (!clickableFilename && !explicitDownload && !strongHref) return;
 
-      [
+      const attrNames = [
         el.getAttribute?.('download'),
         el.getAttribute?.('data-filename'),
         el.getAttribute?.('data-file-name'),
         downloadFilenameFromHref(href)
-      ].filter(Boolean).forEach((name) => add(name, href));
+      ].filter(Boolean);
 
-      visibleNames.forEach((name) => add(name, href));
-      labelNames.forEach((name) => add(name, href));
+      attrNames.forEach((name) => add(name, href, { messageId, sandboxPath: normalizeSandboxPath(href, name) }));
+      visibleNames.forEach((name) => add(name, href, { messageId, sandboxPath: normalizeSandboxPath(href, name) }));
+      labelNames.forEach((name) => add(name, href, { messageId, sandboxPath: normalizeSandboxPath(href, name) }));
     };
 
     try {
@@ -2555,7 +3464,7 @@
 
     const result = Array.from(found.values());
     if (result.length) {
-      log(`files to download detected=${result.length} ${result.map((entry) => entry.name).join(' | ')}`);
+      log(`files to download detected=${result.length} ${result.map((entry) => `${entry.name}${entry.url ? '' : ' (no-url)'}`).join(' | ')}`);
     }
     return result;
   }
@@ -3329,6 +4238,11 @@
           map.set(key, {
             name,
             url: String(entry?.url || ''),
+            sandboxPath: String(entry?.sandboxPath || ''),
+            fileId: String(entry?.fileId || ''),
+            conversationId: String(entry?.conversationId || ''),
+            projectId: String(entry?.projectId || ''),
+            messageId: String(entry?.messageId || ''),
             messageIndex: messageIndex + 1
           });
         }
@@ -3397,7 +4311,7 @@
       try {
         setStatus(`Attachment ${i + 1}/${attachments.length}: ${attachment.name}`);
         log(`full chat attachment fetch ${i + 1}/${attachments.length} ${attachment.name} ${attachment.url}`);
-        const result = await fetchAttachmentBytes(attachment.url);
+        const result = await fetchUploadedFileBytes(attachment.url, attachment);
         files.push({ name: zipPath, content: result.bytes });
         downloaded += 1;
         log(`full chat attachment added ${zipPath} bytes=${result.bytes.length}`);
@@ -3424,7 +4338,7 @@
         log(`full chat download fetch ${i + 1}/${downloadRefs.length} ${entry.name} ${entry.url}`);
         const result = validateDownloadedFilePayload(
           entry.name,
-          await fetchDownloadFileBytes(entry.url)
+          await fetchDownloadFileBytes(entry.url, entry)
         );
         files.push({ name: zipPath, content: result.bytes });
         offeredDownloaded += 1;

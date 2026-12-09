@@ -217,7 +217,8 @@ function isAllowedAttachmentUrl(value) {
     return host === 'chatgpt.com'
       || host === 'chat.openai.com'
       || host.endsWith('.oaiusercontent.com')
-      || host.endsWith('.openai.com');
+      || host.endsWith('.openai.com')
+      || host.endsWith('.blob.core.windows.net');
   } catch {
     return false;
   }
